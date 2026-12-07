@@ -7,6 +7,11 @@ import sib_api_v3_sdk
 from sib_api_v3_sdk.rest import ApiException
 from twilio.rest import Client
 from datetime import time as dt_time, timedelta
+import re
+from xml.sax.saxutils import escape
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 
 def safe_time(t):
     """
@@ -91,10 +96,120 @@ twilio = Client(TWILIO_SID, TWILIO_TOKEN)
 # =====================================================
 # SMS FUNCTION
 # =====================================================
-def send_sms(message, mobile):
+# def send_sms(message, mobile):
+#     try:
+#         mobile = str(mobile).strip()
+
+#         payload = {
+#             "user_name": SMS_USER,
+#             "user_password": SMS_PASS,
+#             "mobile": mobile,
+#             "sender_id": SENDER_ID,
+#             "type": "F",
+#             "text": message
+#         }
+
+#         r = requests.get(SMS_API_URL, params=payload, timeout=20)
+#         print("📱 SMS API:", r.status_code, r.text)
+
+#         return r.status_code == 200
+
+#     except Exception as e:
+#         print("❌ SMS Error:", e)
+#         return False
+
+
+# =====================================================
+# VALUEFIRST XML API + TEST WHITELIST CONFIG
+# =====================================================
+VF_API_KEY = os.getenv("VF_API_KEY")
+VF_TOKEN_URL = "https://203.212.70.100/psms/api/messages/token?action=generate"
+VF_SMS_URL = "https://203.212.70.100/psms/servlet/psms.Eservice2"
+
+TEST_VF_PHONES = {"917355383021"}  # Sirf is number par ValueFirst chalega
+
+
+def get_valid_vf_token():
+    """PyMySQL se valid Bearer Token nikalta hai; expiry se 24h pehle auto-rotate karta hai."""
+    if not VF_API_KEY:
+        print("❌ ERROR: VF_API_KEY not found in environment variables!")
+        return None
+
+    conn = None
+    cursor = None
+    old_token = None
+
+    try:
+        conn = pymysql.connect(**db_config)
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT token, expiry_date FROM sms_api_token WHERE id = 1")
+        row = cursor.fetchone()
+
+        now_naive = datetime.now(IST).replace(tzinfo=None)
+
+        if row and row["token"] and row["expiry_date"]:
+            old_token = row["token"]
+            if row["expiry_date"] > (now_naive + timedelta(hours=24)):
+                return old_token
+
+        print("🔄 Generating/Rotating ValueFirst Bearer Token (Online/Offline Cron)...")
+        headers = {
+            "apikey": VF_API_KEY,
+            "Content-Type": "application/json"
+        }
+        payload = {"old_token": old_token} if old_token else {}
+
+        res = requests.post(
+            VF_TOKEN_URL,
+            headers=headers,
+            json=payload,
+            timeout=15,
+            verify=False
+        )
+        res.raise_for_status()
+        data = res.json()
+
+        new_token = data.get("token")
+        expiry_str = data.get("expiryDate")
+
+        if not new_token or not expiry_str:
+            print("❌ Invalid token response:", data)
+            return None
+
+        expiry_dt = datetime.strptime(expiry_str, "%Y-%m-%d %H:%M:%S")
+
+        cursor.execute("""
+            INSERT INTO sms_api_token (id, token, expiry_date)
+            VALUES (1, %s, %s)
+            ON DUPLICATE KEY UPDATE token = VALUES(token), expiry_date = VALUES(expiry_date)
+        """, (new_token, expiry_dt))
+        conn.commit()
+
+        print(f"✅ New ValueFirst token saved! Expires on: {expiry_dt}")
+        return new_token
+
+    except Exception as e:
+        print("❌ Error getting ValueFirst token:", e)
+        return None
+
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+
+
+def format_sms_phone(phone):
+    digits = re.sub(r"\D", "", str(phone))
+    if len(digits) == 10:
+        return "91" + digits
+    return digits
+
+
+def send_sms_old(message, mobile):
     try:
         mobile = str(mobile).strip()
-
         payload = {
             "user_name": SMS_USER,
             "user_password": SMS_PASS,
@@ -103,14 +218,58 @@ def send_sms(message, mobile):
             "type": "F",
             "text": message
         }
-
         r = requests.get(SMS_API_URL, params=payload, timeout=20)
-        print("📱 SMS API:", r.status_code, r.text)
-
+        print("📱 [OLD SMS] API:", r.status_code, r.text)
         return r.status_code == 200
+    except Exception as e:
+        print("❌ [OLD SMS] Error:", e)
+        return False
+
+
+def send_sms(message, mobile):
+    clean_phone = format_sms_phone(mobile)
+
+    # Agar test number nahi hai -> purane API se bhejo (Production safe)
+    if clean_phone not in TEST_VF_PHONES:
+        return send_sms_old(message, mobile)
+
+    # Sirf TEST_VF_PHONES ke liye naya ValueFirst API chalega
+    print(f"🧪 [TEST MODE] Sending Offline SMS via ValueFirst to {clean_phone}...")
+    try:
+        token = get_valid_vf_token()
+        if not token:
+            print("❌ SMS aborted: Could not obtain Bearer Token.")
+            return False
+
+        safe_text = escape(message, {'"': "&quot;", "'": "&apos;"})
+
+        xml_payload = f"""<?xml version="1.0" encoding="ISO-8859-1"?>
+<!DOCTYPE MESSAGE SYSTEM "http://127.0.0.1:80/psms/dtd/messagev12.dtd">
+<MESSAGE VER="1.2">
+    <USER />
+    <SMS UDH="0" CODING="1" TEXT="{safe_text}" PROPERTY="0" ID="1">
+        <ADDRESS FROM="{SENDER_ID}" TO="{clean_phone}" SEQ="1" />
+    </SMS>
+</MESSAGE>"""
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/xml"
+        }
+
+        r = requests.post(
+            VF_SMS_URL,
+            headers=headers,
+            data=xml_payload.encode("utf-8"),
+            timeout=15,
+            verify=False
+        )
+        print(f"📱 [VF SMS] API ({r.status_code}):", r.text)
+
+        return r.status_code == 200 and "<GUID" in r.text and "<ERROR" not in r.text
 
     except Exception as e:
-        print("❌ SMS Error:", e)
+        print("❌ [VF SMS] Error:", e)
         return False
 
     # for sending multiple emails 
